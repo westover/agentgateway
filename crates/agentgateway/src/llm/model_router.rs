@@ -8,6 +8,8 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use rand::seq::IndexedRandom;
 use serde_json::Value;
 
+use headers::{ContentEncoding, HeaderMapExt};
+
 use crate::http::transformation_cel::TransformationMetadata;
 use crate::http::{self, Request, Response};
 use crate::types::agent::{
@@ -477,6 +479,11 @@ fn rewrite_body_model(req: &mut Request, mut body: Value, target: &str) -> Route
 	})?;
 	*req.body_mut() = http::Body::from(body);
 	req.headers_mut().remove(::http::header::CONTENT_LENGTH);
+	// The rebuilt body is plaintext JSON. Strip any Content-Encoding so a gzipped
+	// inbound request (decoded in body_bytes) is not forwarded to the upstream with
+	// a stale `Content-Encoding: gzip` header describing bytes that are no longer
+	// compressed.
+	req.headers_mut().remove(::http::header::CONTENT_ENCODING);
 	req.extensions_mut().remove::<cel::BufferedBody>();
 	Ok(())
 }
@@ -609,6 +616,38 @@ async fn body_bytes(req: &mut Request) -> RouterResult<Bytes> {
 	}
 	if body.len() == inspect_limit {
 		body.truncate(limit);
+	}
+	// Decode Content-Encoding on the buffered copy so the routing JSON parse in
+	// requested_model() (and any CEL body access / model rewrite that reuse
+	// BufferedBody) see plaintext. The Claude Code harness gzip-compresses request
+	// bodies above a size threshold; without this, requested_model() hands the
+	// compressed bytes to serde_json and rejects them with a misleading
+	// "LLM request body must be valid JSON" 400 before the request is ever routed.
+	//
+	// This is the ROUTING-parse half of the request-decode fix (#2402/#318). The
+	// standalone-router refactor (#2330) left this parse reading the raw body; the
+	// original request-decode commit (read_body_and_default_model) only covered the
+	// provider-parse half, so a gzipped body still 400'd here first. We decode only
+	// the BUFFERED copy and leave req.body_mut()/headers untouched: the verbatim
+	// passthrough route forwards the original compressed body + Content-Encoding to
+	// the upstream (which decodes it natively), and the model-rewrite path
+	// re-serializes this plaintext Value and strips Content-Encoding in
+	// rewrite_body_model().
+	if let Some(ce) = req.headers().typed_get::<ContentEncoding>() {
+		let (encoding, decoded) =
+			http::compression::to_bytes_with_decompression(http::Body::from(body.clone()), Some(&ce), limit)
+				.await
+				.map_err(|err| {
+					tracing::debug!(%err, "failed to decode Content-Encoding on LLM request body");
+					Box::new(llm_error_response(
+						::http::StatusCode::BAD_REQUEST,
+						"Failed to decode Content-Encoding on LLM request body",
+						"invalid_request_body",
+					))
+				})?;
+		if encoding.is_some() {
+			body = decoded;
+		}
 	}
 	req.extensions_mut().insert(cel::BufferedBody(body.clone()));
 	Ok(body)
